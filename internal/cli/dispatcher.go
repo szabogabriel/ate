@@ -39,6 +39,8 @@ func DispatchToWithWriters(args []string, stdout, stderr io.Writer) error {
 		return runUntag(stdout, args[1:])
 	case "find":
 		return runFind(stdout, args[1:])
+	case "locate":
+		return runLocate(stdout, args[1:])
 	case "config":
 		return runConfig(stdout, args[1:])
 	case "info":

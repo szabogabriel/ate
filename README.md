@@ -159,6 +159,17 @@ Positive tags use AND matching by default. `--any` makes positive tags use OR ma
 
 Use `ate find -h` for all search options.
 
+## Locate an external file
+
+```bash
+ate locate ~/Downloads/report.pdf
+ate locate /mnt/incoming/photo.jpg
+```
+
+`locate` compares one regular file outside the storage against active indexed files. It uses checksum first, then filename, size, and modification time to rank matches. The command prints absolute vault paths and the evidence that matched.
+
+When several files receive the strongest score, all strongest matches are printed. `locate` does not modify, copy, move, or tag the external or indexed file.
+
 ## Ignore rules
 
 Create `.ateignore` files to exclude files and directories from indexing:
@@ -209,8 +220,8 @@ ate help
 ate help tag
 ate tag --help
 ate find --help
+ate locate --help
 ate --version
-ate version
 ```
 
 Options must appear before positional arguments. Use `--` to end option parsing.
@@ -219,6 +230,7 @@ Options must appear before positional arguments. Use `--` to end option parsing.
 
 - ATE never moves, renames, edits, or deletes user files.
 - Reading file content for indexing and checksums is allowed.
+- `locate` is the explicit exception that reads a user-specified file outside the indexed vault.
 - Operations are synchronous and explicitly initiated.
 - Storage metadata is local under `.ate/`.
 - Symlinks are indexed as objects and are not followed.

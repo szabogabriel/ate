@@ -16,6 +16,7 @@ func showHelp(w io.Writer) error {
 	fmt.Fprintln(w, "  tag       Assign tags to objects")
 	fmt.Fprintln(w, "  untag     Remove assignments")
 	fmt.Fprintln(w, "  find      Search indexed objects")
+	fmt.Fprintln(w, "  locate    Find an external file inside the indexed storage")
 	fmt.Fprintln(w, "  version   Show the executable version")
 	fmt.Fprintln(w, "  config    List, read, or update storage configuration")
 	fmt.Fprintln(w, "  info      Show stored metadata and database statistics")
@@ -58,8 +59,21 @@ func showCommandHelp(w io.Writer, command string) error {
 		fmt.Fprintln(w, "  ate find -i location:italy")
 		fmt.Fprintln(w, "  ate find --scope photos --name '*.jpg' holiday")
 		fmt.Fprintln(w, "  ate find --type file --untagged")
+	case "locate":
+		fmt.Fprintln(w, "Usage: ate locate <external-file>")
+		fmt.Fprintln(w, "  Match by checksum, filename, size, and modification time")
+		fmt.Fprintln(w, "  Prints absolute paths for the strongest matching indexed files")
+		fmt.Fprintln(w, "Examples:")
+		fmt.Fprintln(w, "  ate locate ~/Downloads/report.pdf")
+		fmt.Fprintln(w, "  ate locate /mnt/incoming/photo.jpg")
 	case "help":
 		fmt.Fprintln(w, "Usage: ate help [command]")
+		fmt.Fprintln(w, "  Shows help about a specific command")
+		fmt.Fprintln(w, "  If COMMAND is not given, the general help is shown")
+		fmt.Fprintln(w, "  Examples:")
+		fmt.Fprintln(w, "    ate help")
+		fmt.Fprintln(w, "    ate help init")
+		fmt.Fprintln(w, "    ate help tag")
 	case "version":
 		fmt.Fprintln(w, "Usage: ate version")
 	case "config":

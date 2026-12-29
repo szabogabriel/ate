@@ -556,6 +556,87 @@ func TestReconcileProgressRendererNonTTY(t *testing.T) {
 	}
 }
 
+func TestLocateHelp(t *testing.T) {
+	var out bytes.Buffer
+	if err := DispatchTo([]string{"locate", "--help"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Usage: ate locate") {
+		t.Fatalf("unexpected locate help: %q", out.String())
+	}
+}
+
+func TestLocateExternalFileByChecksum(t *testing.T) {
+	root := t.TempDir()
+	oldDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldDir) })
+
+	var out bytes.Buffer
+	if err := DispatchTo([]string{"init"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	vaultFile := filepath.Join(root, "photos", "report.pdf")
+	if err := os.MkdirAll(filepath.Dir(vaultFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(vaultFile, []byte("identical report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := DispatchTo([]string{"load"}, &out); err != nil {
+		t.Fatal(err)
+	}
+
+	externalDir := t.TempDir()
+	externalFile := filepath.Join(externalDir, "report-copy.pdf")
+	if err := os.WriteFile(externalFile, []byte("identical report"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := DispatchTo([]string{"locate", externalFile}, &out); err != nil {
+		t.Fatalf("locate failed: %v", err)
+	}
+	if !strings.Contains(out.String(), vaultFile) {
+		t.Fatalf("locate did not return vault path: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "checksum") {
+		t.Fatalf("locate did not report checksum match: %q", out.String())
+	}
+}
+
+func TestLocateNoMatch(t *testing.T) {
+	root := t.TempDir()
+	oldDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldDir) })
+
+	var out bytes.Buffer
+	if err := DispatchTo([]string{"init"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	externalFile := filepath.Join(t.TempDir(), "missing.bin")
+	if err := os.WriteFile(externalFile, []byte("nothing matches"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = DispatchTo([]string{"locate", externalFile}, &out)
+	if err == nil || !strings.Contains(err.Error(), "no matches") {
+		t.Fatalf("unexpected locate no-match result: %v", err)
+	}
+}
+
 func mustRoot(t *testing.T, path string) *storage.Root {
 	t.Helper()
 	root, err := storage.NewRoot(path)
