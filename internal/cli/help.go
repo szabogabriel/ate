@@ -41,6 +41,23 @@ func showCommandHelp(w io.Writer, command string) error {
 		fmt.Fprintln(w, "Usage: ate untag [--recursive|-r] <tags> <target>...")
 	case "find":
 		fmt.Fprintln(w, "Usage: ate find [options] [tag-list]")
+		fmt.Fprintln(w, "  --any                  Match any positive tag (default: AND)")
+		fmt.Fprintln(w, "  --exclude <tag-list>   Exclude objects with any listed tag")
+		fmt.Fprintln(w, "  -i, --ignore-case      Match tag names and values case-insensitively")
+		fmt.Fprintln(w, "  --scope <path>         Restrict results to a storage-relative or working-directory-relative scope")
+		fmt.Fprintln(w, "  --name <pattern>       Match filenames using *, ?, character classes, or **")
+		fmt.Fprintln(w, "  --type <type>          Filter by file, directory, or symlink")
+		fmt.Fprintln(w, "  --untagged             Match active objects without assignments")
+		fmt.Fprintln(w, "  --include-deleted      Include active and deleted history")
+		fmt.Fprintln(w, "  --deleted              Match deleted history only")
+		fmt.Fprintln(w, "  --                     End option parsing")
+		fmt.Fprintln(w, "Examples:")
+		fmt.Fprintln(w, "  ate find holiday")
+		fmt.Fprintln(w, "  ate find --any holiday,business")
+		fmt.Fprintln(w, "  ate find --exclude work holiday")
+		fmt.Fprintln(w, "  ate find -i location:italy")
+		fmt.Fprintln(w, "  ate find --scope photos --name '*.jpg' holiday")
+		fmt.Fprintln(w, "  ate find --type file --untagged")
 	case "help":
 		fmt.Fprintln(w, "Usage: ate help [command]")
 	case "version":

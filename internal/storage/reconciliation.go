@@ -48,6 +48,12 @@ type ReconcilePlan struct {
 func (p *ReconcilePlan) Sort() {
 	sort.Slice(p.Items, func(i, j int) bool {
 		if p.Items[i].Path == p.Items[j].Path {
+			if p.Items[i].Action == ActionDelete && p.Items[j].Action == ActionCreate {
+				return true
+			}
+			if p.Items[i].Action == ActionCreate && p.Items[j].Action == ActionDelete {
+				return false
+			}
 			if p.Items[i].ObjectID == p.Items[j].ObjectID {
 				return p.Items[i].Action < p.Items[j].Action
 			}
@@ -113,11 +119,15 @@ func BuildReconcilePlan(result *TraversalResult, stored []StoredObject, scope st
 	for _, observed := range result.Objects {
 		observedPaths[observed.StorageRelative] = observed
 		if existing, ok := storedByPath[observed.StorageRelative]; ok {
-			if existing.Type != observed.Type {
+			identityChanged := existing.Type == observed.Type && existing.FilesystemHint != "" && observed.FilesystemHint != "" && existing.FilesystemHint != observed.FilesystemHint
+			if existing.Type != observed.Type || identityChanged {
 				plan.Items = append(plan.Items,
-					ReconcileItem{Action: ActionDelete, ObjectID: existing.ID, Path: observed.StorageRelative, Reason: "object type changed; old identity not transferred"},
+					ReconcileItem{Action: ActionDelete, ObjectID: existing.ID, Path: observed.StorageRelative, Reason: "object identity changed; old identity and tags not transferred"},
 					ReconcileItem{Action: ActionCreate, Path: observed.StorageRelative, Observed: &observed, Reason: "new object identity"},
 				)
+				if identityChanged {
+					plan.Ambiguities = append(plan.Ambiguities, "same-path identity changed for "+observed.StorageRelative+"; old tags not transferred")
+				}
 				continue
 			}
 			if observed.Ignored {
@@ -136,29 +146,57 @@ func BuildReconcilePlan(result *TraversalResult, stored []StoredObject, scope st
 
 	if result.Complete {
 		matchedMoves := map[string]StoredObject{}
+		usedStoredIDs := map[int64]bool{}
+		ambiguousStoredIDs := map[int64]bool{}
+		candidateUsage := map[int64]int{}
+		candidateForObserved := map[string][]StoredObject{}
 		for _, observed := range result.Objects {
 			if _, exists := storedByPath[observed.StorageRelative]; exists {
 				continue
 			}
 			candidates := []StoredObject{}
 			for _, missing := range storedInScope {
+				if missing.Lifecycle != "active" {
+					continue
+				}
 				if _, seen := observedPaths[missing.Path]; seen {
 					continue
 				}
 				if missing.Type != observed.Type {
 					continue
 				}
-				if observed.FilesystemHint != "" && missing.FilesystemHint == observed.FilesystemHint {
+				if observed.FilesystemHint != "" && missing.FilesystemHint != "" && missing.FilesystemHint == observed.FilesystemHint {
 					candidates = append(candidates, missing)
 				}
 			}
+			candidateForObserved[observed.StorageRelative] = candidates
 			if len(candidates) == 1 {
-				matchedMoves[observed.StorageRelative] = candidates[0]
-				plan.Items = append(plan.Items, ReconcileItem{Action: ActionMove, ObjectID: candidates[0].ID, Path: observed.StorageRelative, Observed: &observed, Reason: "unique stable filesystem identity"})
+				candidateUsage[candidates[0].ID]++
+			}
+		}
+		for _, observed := range result.Objects {
+			if _, exists := storedByPath[observed.StorageRelative]; exists {
+				continue
+			}
+			candidates := candidateForObserved[observed.StorageRelative]
+			if len(candidates) == 1 {
+				candidate := candidates[0]
+				if candidateUsage[candidate.ID] != 1 || usedStoredIDs[candidate.ID] {
+					ambiguousStoredIDs[candidate.ID] = true
+					plan.Ambiguities = append(plan.Ambiguities, "ambiguous move identity "+candidate.Path+"; tags not transferred")
+					plan.Items = append(plan.Items, ReconcileItem{Action: ActionCreate, Path: observed.StorageRelative, Observed: &observed, Reason: "ambiguous identity; new object without inherited tags"})
+					continue
+				}
+				usedStoredIDs[candidate.ID] = true
+				matchedMoves[observed.StorageRelative] = candidate
+				plan.Items = append(plan.Items, ReconcileItem{Action: ActionMove, ObjectID: candidate.ID, Path: observed.StorageRelative, Observed: &observed, Reason: "unique stable filesystem identity"})
 				continue
 			}
 			if len(candidates) > 1 {
 				plan.Ambiguities = append(plan.Ambiguities, "ambiguous move for "+observed.StorageRelative+"; tags not transferred")
+				for _, candidate := range candidates {
+					ambiguousStoredIDs[candidate.ID] = true
+				}
 			}
 			if _, exists := storedByPath[observed.StorageRelative]; !exists {
 				plan.Items = append(plan.Items, ReconcileItem{Action: ActionCreate, Path: observed.StorageRelative, Observed: &observed, Reason: "new object; identity not inherited from content"})
@@ -167,6 +205,9 @@ func BuildReconcilePlan(result *TraversalResult, stored []StoredObject, scope st
 
 		for _, missing := range storedInScope {
 			if missing.Lifecycle != "active" {
+				continue
+			}
+			if ambiguousStoredIDs[missing.ID] {
 				continue
 			}
 			if _, present := observedPaths[missing.Path]; present {
@@ -249,6 +290,9 @@ func ApplyReconcilePlan(ctx context.Context, database *Database, plan *Reconcile
 				if err != nil {
 					return fmt.Errorf("update object %s: %w", item.Path, err)
 				}
+				if err := refreshTechnicalTags(ctx, conn, item.ObjectID, item.Observed, now); err != nil {
+					return err
+				}
 			case ActionMove:
 				if item.Observed == nil {
 					return fmt.Errorf("move action has no observation")
@@ -259,6 +303,9 @@ func ApplyReconcilePlan(ctx context.Context, database *Database, plan *Reconcile
 				`, item.Path, item.Name(), item.Observed.Size, item.Observed.ModTime, item.Observed.ChangeTime, item.Observed.Checksum, item.Observed.FilesystemHint, item.ObjectID)
 				if err != nil {
 					return fmt.Errorf("move object %s: %w", item.Path, err)
+				}
+				if err := refreshTechnicalTags(ctx, conn, item.ObjectID, item.Observed, now); err != nil {
+					return err
 				}
 			case ActionDelete:
 				_, err := conn.ExecContext(ctx, `
@@ -282,6 +329,9 @@ func ApplyReconcilePlan(ctx context.Context, database *Database, plan *Reconcile
 				`, item.Observed.Size, item.Observed.ModTime, item.Observed.ChangeTime, item.Observed.FilesystemHint, item.ObjectID)
 				if err != nil {
 					return fmt.Errorf("reactivate object %s: %w", item.Path, err)
+				}
+				if err := refreshTechnicalTags(ctx, conn, item.ObjectID, item.Observed, now); err != nil {
+					return err
 				}
 			}
 		}
@@ -333,6 +383,21 @@ func applyTechnicalTags(ctx context.Context, conn *sql.Conn, objectID int64, obs
 		}
 	}
 	return nil
+}
+
+func refreshTechnicalTags(ctx context.Context, conn *sql.Conn, objectID int64, observed *ObservedObject, now string) error {
+	if observed == nil || observed.Type != "file" {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, `
+		DELETE FROM assignments
+		WHERE object_id=? AND tag_id IN (
+			SELECT id FROM tags WHERE category IN ('mime-type','file.extension','file.name')
+		)
+	`, objectID); err != nil {
+		return fmt.Errorf("remove obsolete technical tags: %w", err)
+	}
+	return applyTechnicalTags(ctx, conn, objectID, observed, now)
 }
 
 func filepathBase(storageRelative string) string {

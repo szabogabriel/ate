@@ -1,0 +1,15 @@
+# Local ATE storage
+**/.ate/
+
+# Build and release outputs
+/ate
+/dist/
+/bin/
+
+# Go test and coverage artifacts
+coverage.out
+*.test
+
+# Temporary files
+*.tmp
+*.swp

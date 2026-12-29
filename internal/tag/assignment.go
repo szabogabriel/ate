@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/szabogabriel/ate/internal/storage"
@@ -137,12 +138,14 @@ func Assign(ctx context.Context, root *storage.Root, workingDir string, tags []T
 					return nil, fmt.Errorf("autoload target does not exist: %s", objectPath)
 				}
 			}
-			reconciliation, err := storage.RunReconciliation(ctx, root, workingDir, "", storage.ReconcileOptions{})
-			if err != nil {
-				return nil, fmt.Errorf("autoload reconciliation: %w", err)
-			}
-			if reconciliation.Plan == nil || !reconciliation.Plan.Complete {
-				return nil, fmt.Errorf("autoload reconciliation incomplete")
+			for _, missingPath := range scopedAutoloadPaths(layout, missing) {
+				reconciliation, err := storage.RunReconciliation(ctx, root, workingDir, missingPath, storage.ReconcileOptions{})
+				if err != nil {
+					return nil, fmt.Errorf("autoload reconciliation for %s: %w", missingPath, err)
+				}
+				if reconciliation.Plan == nil || !reconciliation.Plan.Complete {
+					return nil, fmt.Errorf("autoload reconciliation incomplete for %s", missingPath)
+				}
 			}
 			if err := database.WithReadTransaction(ctx, func(conn *sql.Conn) error {
 				for _, objectPath := range missing {
@@ -275,7 +278,7 @@ func Unassign(ctx context.Context, root *storage.Root, workingDir string, tags [
 				return nil, fmt.Errorf("cannot untag recursively: traversal incomplete: %v", traversal.Failures)
 			}
 			for _, observed := range traversal.Objects {
-				if !observed.Ignored && observed.Type != "directory" {
+				if !observed.Ignored {
 					objectPaths[observed.StorageRelative] = struct{}{}
 				}
 			}
@@ -353,4 +356,24 @@ func Unassign(ctx context.Context, root *storage.Root, workingDir string, tags [
 
 func timeNowRFC3339() string {
 	return time.Now().UTC().Format("2006-01-02T15:04:05.999999999Z07:00")
+}
+
+func scopedAutoloadPaths(layout *storage.Layout, missing []string) []string {
+	paths := append([]string{}, missing...)
+	sort.Strings(paths)
+	result := []string{}
+	for _, candidate := range paths {
+		covered := false
+		for _, existing := range result {
+			if candidate == existing || strings.HasPrefix(candidate, strings.TrimSuffix(existing, "/")+"/") {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		result = append(result, candidate)
+	}
+	return result
 }

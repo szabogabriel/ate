@@ -208,7 +208,15 @@ func TestUnassignRecursiveActiveDescendants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if removed.Assignments != 2 {
-		t.Fatalf("recursive untag removed %d assignments, want 2", removed.Assignments)
+	if removed.Assignments != 4 {
+		t.Fatalf("recursive untag removed %d assignments, want 4", removed.Assignments)
+	}
+}
+
+func TestScopedAutoloadPathsAreMinimal(t *testing.T) {
+	_, layout, _ := initializeTagTestStorage(t)
+	paths := scopedAutoloadPaths(layout, []string{"photos/nested/file.txt", "photos/nested", "photos/other.txt"})
+	if len(paths) != 2 {
+		t.Fatalf("autoload scopes=%v, want 2", paths)
 	}
 }

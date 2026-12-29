@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"strings"
 	"testing"
 	"time"
 )
@@ -104,11 +106,11 @@ func TestApplyReconcilePlanRollbackPreservesAssignments(t *testing.T) {
 		t.Fatal(err)
 	}
 	var assignments int
-	if err := database.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM assignments`).Scan(&assignments); err != nil {
+	if err := database.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM assignments a JOIN tags t ON t.id=a.tag_id WHERE t.category IS NULL AND t.value='holiday'`).Scan(&assignments); err != nil {
 		t.Fatal(err)
 	}
 	if assignments != 1 {
-		t.Fatalf("assignments=%d, want 1", assignments)
+		t.Fatalf("holiday assignment count=%d, want 1", assignments)
 	}
 }
 
@@ -157,6 +159,126 @@ func TestApplyCreateAddsTechnicalTags(t *testing.T) {
 		}
 		if count != 1 {
 			t.Fatalf("missing technical tag %s", expected)
+		}
+	}
+}
+
+func TestBuildReconcilePlanRejectsOneToManyMove(t *testing.T) {
+	stored := []StoredObject{{ID: 7, Path: "old.txt", Name: "old.txt", Type: "file", Lifecycle: "active", FilesystemHint: "dev=1,ino=7"}}
+	observed := []ObservedObject{
+		{StorageRelative: "new.txt", Type: "file", FilesystemHint: "dev=1,ino=7"},
+		{StorageRelative: "another.txt", Type: "file", FilesystemHint: "dev=1,ino=7"},
+	}
+	plan := BuildReconcilePlan(&TraversalResult{Complete: true, Objects: observed}, stored, ".")
+	moves := 0
+	creates := 0
+	deletes := 0
+	for _, item := range plan.Items {
+		switch item.Action {
+		case ActionMove:
+			moves++
+		case ActionCreate:
+			creates++
+		case ActionDelete:
+			deletes++
+		}
+	}
+	if moves != 0 || creates != 2 || deletes != 0 || len(plan.Ambiguities) == 0 {
+		t.Fatalf("unexpected one-to-many plan: moves=%d creates=%d deletes=%d ambiguities=%v items=%#v", moves, creates, deletes, plan.Ambiguities, plan.Items)
+	}
+}
+
+func TestBuildReconcilePlanSamePathReplacementHasNoTagInheritance(t *testing.T) {
+	stored := []StoredObject{{ID: 9, Path: "report.pdf", Name: "report.pdf", Type: "file", Lifecycle: "active", FilesystemHint: "dev=1,ino=9"}}
+	observed := ObservedObject{StorageRelative: "report.pdf", Type: "file", FilesystemHint: "dev=1,ino=10"}
+	plan := BuildReconcilePlan(&TraversalResult{Complete: true, Objects: []ObservedObject{observed}}, stored, ".")
+	foundDelete, foundCreate := false, false
+	for _, item := range plan.Items {
+		if item.Action == ActionDelete && item.ObjectID == 9 {
+			foundDelete = true
+		}
+		if item.Action == ActionCreate && item.Path == "report.pdf" {
+			foundCreate = true
+		}
+		if item.Action == ActionUpdate && item.ObjectID == 9 {
+			t.Fatal("replacement inherited existing identity")
+		}
+	}
+	if !foundDelete || !foundCreate || len(plan.Ambiguities) == 0 {
+		t.Fatalf("unexpected replacement plan: %#v ambiguities=%v", plan.Items, plan.Ambiguities)
+	}
+}
+
+func TestApplyMoveRefreshesTechnicalTags(t *testing.T) {
+	database := openInitializedDatabase(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := database.SQL().ExecContext(ctx, `INSERT INTO objects(root_relative_path,name,object_type,indexed_at,lifecycle_state,filesystem_hint) VALUES ('photo.jpg','photo.jpg','file',?,'active','dev=1,ino=1')`, now); err != nil {
+		t.Fatal(err)
+	}
+	var objectID int64
+	if err := database.SQL().QueryRow(`SELECT id FROM objects WHERE root_relative_path='photo.jpg'`).Scan(&objectID); err != nil {
+		t.Fatal(err)
+	}
+	for _, tag := range []struct{ category, value string }{
+		{"mime-type", "image/jpeg"}, {"file.extension", "jpg"}, {"file.name", "photo.jpg"}, {"", "holiday"},
+	} {
+		var tagID int64
+		var err error
+		if tag.category == "" {
+			err = database.SQL().QueryRow(`SELECT id FROM tags WHERE category IS NULL AND value=?`, tag.value).Scan(&tagID)
+			if err == sql.ErrNoRows {
+				inserted, err := database.SQL().Exec(`INSERT INTO tags(category,value,created_at) VALUES (NULL,?,?)`, tag.value, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tagID, _ = inserted.LastInsertId()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			err = database.SQL().QueryRow(`SELECT id FROM tags WHERE category=? AND value=?`, tag.category, tag.value).Scan(&tagID)
+			if err == sql.ErrNoRows {
+				inserted, err := database.SQL().Exec(`INSERT INTO tags(category,value,created_at) VALUES (?,?,?)`, tag.category, tag.value, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tagID, _ = inserted.LastInsertId()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := database.SQL().Exec(`INSERT INTO assignments(object_id,tag_id,assigned_at) VALUES (?,?,?)`, objectID, tagID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	plan := &ReconcilePlan{Complete: true, Items: []ReconcileItem{{Action: ActionMove, ObjectID: objectID, Path: "holiday.png", Observed: &ObservedObject{StorageRelative: "holiday.png", Type: "file", MIMEType: "image/png", Extension: "png", FileName: "holiday.png", FilesystemHint: "dev=1,ino=1"}}}}
+	if err := ApplyReconcilePlan(ctx, database, plan); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := database.SQL().Query(`SELECT COALESCE(t.category,'')||':'||t.value FROM assignments a JOIN tags t ON t.id=a.tag_id WHERE a.object_id=?`, objectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var values []string
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			t.Fatal(err)
+		}
+		values = append(values, value)
+	}
+	joined := strings.Join(values, "|")
+	for _, obsolete := range []string{"mime-type:image/jpeg", "file.extension:jpg", "file.name:photo.jpg"} {
+		if strings.Contains(joined, obsolete) {
+			t.Fatalf("obsolete technical tag remains: %s", obsolete)
+		}
+	}
+	for _, current := range []string{"mime-type:image/png", "file.extension:png", "file.name:holiday.png", ":holiday"} {
+		if !strings.Contains(joined, current) {
+			t.Fatalf("missing current tag %s in %s", current, joined)
 		}
 	}
 }

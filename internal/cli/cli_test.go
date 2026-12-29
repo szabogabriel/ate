@@ -524,6 +524,29 @@ func TestInitFaultLeavesNoPartialStorage(t *testing.T) {
 	}
 }
 
+func TestFindHelpListsOptions(t *testing.T) {
+	var out bytes.Buffer
+	if err := DispatchTo([]string{"find", "--help"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"Usage: ate find [options] [tag-list]",
+		"--exclude <tag-list>",
+		"--ignore-case",
+		"--scope <path>",
+		"--name <pattern>",
+		"--type <type>",
+		"--untagged",
+		"--include-deleted",
+		"--deleted",
+		"Examples:",
+	} {
+		if !strings.Contains(out.String(), expected) {
+			t.Fatalf("find help missing %q: %q", expected, out.String())
+		}
+	}
+}
+
 func mustRoot(t *testing.T, path string) *storage.Root {
 	t.Helper()
 	root, err := storage.NewRoot(path)

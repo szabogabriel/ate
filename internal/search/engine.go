@@ -38,6 +38,15 @@ func Execute(ctx context.Context, root *storage.Root, workingDir string, query Q
 	}
 	defer database.Close()
 
+	objectTags, err := loadObjectTags(ctx, database.SQL())
+	if err != nil {
+		return nil, err
+	}
+	scopeTypes, err := loadScopeTypes(ctx, database.SQL())
+	if err != nil {
+		return nil, err
+	}
+
 	states := []string{"active"}
 	if query.IncludeDeleted {
 		states = []string{"active", "deleted"}
@@ -71,11 +80,7 @@ func Execute(ctx context.Context, root *storage.Root, workingDir string, query Q
 			continue
 		}
 		if query.Scope != "" {
-			scopeMatch, err := scopeMatches(ctx, database.SQL(), query.Scope, rootRelative)
-			if err != nil {
-				return nil, err
-			}
-			if !scopeMatch {
+			if !scopeMatchesInMemory(scopeTypes, query.Scope, rootRelative) {
 				continue
 			}
 		}
@@ -89,27 +94,14 @@ func Execute(ctx context.Context, root *storage.Root, workingDir string, query Q
 			}
 		}
 
-		positiveMatch, err := matchesPositiveTags(ctx, database.SQL(), id, query.PositiveTags, query.AnyMatch, query.IgnoreCase)
-		if err != nil {
-			return nil, err
-		}
+		positiveMatch := matchesPositiveTagMap(objectTags[id], query.PositiveTags, query.AnyMatch, query.IgnoreCase)
 		if len(query.PositiveTags) > 0 && !positiveMatch {
 			continue
 		}
-		if query.Untagged {
-			untagged, err := isUntagged(ctx, database.SQL(), id)
-			if err != nil {
-				return nil, err
-			}
-			if !untagged {
-				continue
-			}
+		if query.Untagged && len(objectTags[id]) != 0 {
+			continue
 		}
-		excluded, err := matchesExcludedTags(ctx, database.SQL(), id, query.ExcludedTags, query.IgnoreCase)
-		if err != nil {
-			return nil, err
-		}
-		if excluded {
+		if matchesExcludedTagMap(objectTags[id], query.ExcludedTags, query.IgnoreCase) {
 			continue
 		}
 
@@ -237,6 +229,96 @@ func scopeMatches(ctx context.Context, database *sql.DB, scope, rootRelative str
 	return rootRelative == scope, nil
 }
 
+func loadObjectTags(ctx context.Context, database *sql.DB) (map[int64][]appTag.Tag, error) {
+	rows, err := database.QueryContext(ctx, `SELECT a.object_id, COALESCE(t.category,''), t.value FROM assignments a JOIN tags t ON t.id=a.tag_id ORDER BY a.object_id, COALESCE(t.category,''), t.value`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := map[int64][]appTag.Tag{}
+	for rows.Next() {
+		var objectID int64
+		var category, value string
+		if err := rows.Scan(&objectID, &category, &value); err != nil {
+			return nil, err
+		}
+		result[objectID] = append(result[objectID], appTag.Tag{Category: category, Value: value})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func loadScopeTypes(ctx context.Context, database *sql.DB) (map[string]string, error) {
+	rows, err := database.QueryContext(ctx, `SELECT root_relative_path, object_type FROM objects WHERE lifecycle_state IN ('active','deleted')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := map[string]string{}
+	for rows.Next() {
+		var path, objectType string
+		if err := rows.Scan(&path, &objectType); err != nil {
+			return nil, err
+		}
+		result[path] = objectType
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func matchesPositiveTagMap(tags []appTag.Tag, requested []appTag.Tag, anyMatch, ignoreCase bool) bool {
+	if len(requested) == 0 {
+		return true
+	}
+	for _, wanted := range requested {
+		matched := tagMapHas(tags, wanted, ignoreCase)
+		if matched && anyMatch {
+			return true
+		}
+		if !matched && !anyMatch {
+			return false
+		}
+	}
+	return !anyMatch
+}
+
+func matchesExcludedTagMap(tags []appTag.Tag, excluded []appTag.Tag, ignoreCase bool) bool {
+	for _, wanted := range excluded {
+		if tagMapHas(tags, wanted, ignoreCase) {
+			return true
+		}
+	}
+	return false
+}
+
+func tagMapHas(tags []appTag.Tag, wanted appTag.Tag, ignoreCase bool) bool {
+	for _, actual := range tags {
+		if wanted.Category == "" {
+			if actual.Category != "" {
+				continue
+			}
+		} else if ignoreCase {
+			if !strings.EqualFold(actual.Category, wanted.Category) {
+				continue
+			}
+		} else if actual.Category != wanted.Category {
+			continue
+		}
+		if ignoreCase {
+			if strings.EqualFold(actual.Value, wanted.Value) {
+				return true
+			}
+		} else if actual.Value == wanted.Value {
+			return true
+		}
+	}
+	return false
+}
+
 func EscapeText(value string) string {
 	var builder strings.Builder
 	for _, r := range value {
@@ -256,4 +338,15 @@ func EscapeText(value string) string {
 		}
 	}
 	return builder.String()
+}
+
+func scopeMatchesInMemory(scopeTypes map[string]string, scope, rootRelative string) bool {
+	objectType, exists := scopeTypes[scope]
+	if exists && objectType == "directory" {
+		return rootRelative == scope || strings.HasPrefix(rootRelative, strings.TrimSuffix(scope, "/")+"/")
+	}
+	if exists {
+		return rootRelative == scope
+	}
+	return rootRelative == scope || strings.HasPrefix(rootRelative, strings.TrimSuffix(scope, "/")+"/")
 }

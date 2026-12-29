@@ -140,3 +140,5 @@ The detailed policies are in README.md G1-G12 and the authoritative decision reg
 Background daemon/watchdog, automatic indexing, automatic format upgrades, external-file indexing, forced ignore overrides, implicit tag inheritance, file deletion/moving/renaming, trash/BLOB storage, restoration and dedicated deinitialization command.
 
 - [x] Add technical tags for newly indexed regular files: `mime-type`, `file.extension`, and `file.name`.
+
+- [x] Reconciliation regression fixes cover one-to-many moves and same-path replacements.
