@@ -9,7 +9,7 @@ import (
 	"github.com/szabogabriel/ate/internal/storage"
 )
 
-func runLoad(w io.Writer, args []string) error {
+func runLoad(w, progress io.Writer, args []string) error {
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
 		return showCommandHelp(w, "load")
 	}
@@ -37,7 +37,12 @@ func runLoad(w io.Writer, args []string) error {
 	if discovery.Candidate.Kind != storage.CandidateValid {
 		return fmt.Errorf("ate load: discovered storage is %s: %s", discovery.Candidate.Kind, discovery.Candidate.Reason)
 	}
-	result, err := storage.RunReconciliation(context.Background(), discovery.Root, discovery.WorkingDirectory, target, storage.ReconcileOptions{Verify: *verify, DryRun: *dryRun})
+	progressRenderer := newReconcileProgressRenderer(progress)
+	progressCallback := func(update storage.ReconcileProgress) { progressRenderer(update) }
+	if *dryRun {
+		progressCallback = nil
+	}
+	result, err := storage.RunReconciliation(context.Background(), discovery.Root, discovery.WorkingDirectory, target, storage.ReconcileOptions{Verify: *verify, DryRun: *dryRun, Progress: progressCallback})
 	if err != nil {
 		return fmt.Errorf("ate load: %w", err)
 	}

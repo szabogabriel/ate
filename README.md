@@ -106,7 +106,7 @@ Ignore rules are authoritative even for explicitly supplied targets and `--autol
 
 SHA-256 is the default checksum algorithm for regular files. Hash new files and files whose metadata indicates changed content; reuse existing hashes otherwise. `--verify` forces recalculation within the selected scope. Configuration may disable hashing; report/handle the resulting reduction in identification reliability. Metadata-based reuse is an optimization, not proof of unchanged content.
 
-`status` is read-only reconciliation, sharing the implementation of `load --dry-run`. `migrate` validates a relocated storage against the filesystem, preserves UUID and original initialization path, reports differences, and supports explicitly requested reconciliation in the future-state CLI. It does not physically move files. Exact migration flags and when relocation metadata is committed need confirmation.
+`status` is read-only reconciliation, sharing the implementation of `load --dry-run`. Mutating `load` operations report `(current/total) path — indexing` and reconciliation progress on stderr; TTYs use carriage returns, while redirected output uses newlines. `load --dry-run` stays silent on progress. `migrate` validates a relocated storage against the filesystem, preserves UUID and original initialization path, reports differences, and supports explicitly requested reconciliation in the future-state CLI. It does not physically move files. Exact migration flags and when relocation metadata is committed need confirmation.
 
 ## 8. Tag grammar
 

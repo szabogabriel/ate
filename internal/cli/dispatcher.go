@@ -10,6 +10,10 @@ func Dispatch(args []string) error {
 }
 
 func DispatchTo(args []string, stdout io.Writer) error {
+	return DispatchToWithWriters(args, stdout, io.Discard)
+}
+
+func DispatchToWithWriters(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return showHelp(stdout)
 	}
@@ -26,9 +30,9 @@ func DispatchTo(args []string, stdout io.Writer) error {
 	case "version", "--version":
 		return showVersion(stdout)
 	case "init":
-		return runInit(stdout, args[1:])
+		return runInit(stdout, stderr, args[1:])
 	case "load":
-		return runLoad(stdout, args[1:])
+		return runLoad(stdout, stderr, args[1:])
 	case "tag":
 		return runTag(stdout, args[1:])
 	case "untag":

@@ -547,6 +547,15 @@ func TestFindHelpListsOptions(t *testing.T) {
 	}
 }
 
+func TestReconcileProgressRendererNonTTY(t *testing.T) {
+	var progress bytes.Buffer
+	renderer := newReconcileProgressRenderer(&progress)
+	renderer(storage.ReconcileProgress{Stage: storage.ReconcileProgressIndexing, Current: 13, Total: 287, Path: "MyFile.txt"})
+	if !strings.Contains(progress.String(), "(13/287) MyFile.txt — indexing") {
+		t.Fatalf("unexpected progress output: %q", progress.String())
+	}
+}
+
 func mustRoot(t *testing.T, path string) *storage.Root {
 	t.Helper()
 	root, err := storage.NewRoot(path)

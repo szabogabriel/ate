@@ -14,7 +14,7 @@ import (
 	"github.com/szabogabriel/ate/internal/storage"
 )
 
-func runInit(w io.Writer, args []string) error {
+func runInit(w, progress io.Writer, args []string) error {
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
 		return showCommandHelp(w, "init")
 	}
@@ -51,7 +51,8 @@ func runInit(w io.Writer, args []string) error {
 		if err != nil {
 			return fmt.Errorf("ate init: run initial reconciliation: %w", err)
 		}
-		result, err := storage.RunReconciliation(context.Background(), discovery.Root, absoluteTarget, "", storage.ReconcileOptions{})
+		progressRenderer := newReconcileProgressRenderer(progress)
+		result, err := storage.RunReconciliation(context.Background(), discovery.Root, absoluteTarget, "", storage.ReconcileOptions{Progress: progressRenderer})
 		if err != nil {
 			return fmt.Errorf("ate init: run initial reconciliation: %w", err)
 		}

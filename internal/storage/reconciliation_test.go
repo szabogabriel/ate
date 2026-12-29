@@ -3,6 +3,8 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -280,5 +282,59 @@ func TestApplyMoveRefreshesTechnicalTags(t *testing.T) {
 		if !strings.Contains(joined, current) {
 			t.Fatalf("missing current tag %s in %s", current, joined)
 		}
+	}
+}
+
+func TestRunReconciliationReportsProgress(t *testing.T) {
+	rootPath := t.TempDir()
+	layout, err := NewLayout(func() *Root { root, _ := NewRoot(rootPath); return root }())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(layout.MetadataDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configText := "[storage]\nuuid = 550e8400-e29b-41d4-a716-446655440000\nname = Progress\ncreatedAt = 2026-12-29T00:00:00Z\ncreatedWith = 0.0.1\nupdatedWith = 0.0.1\nformatVersion = 1\ninitializedPath = " + rootPath + "\nlastKnownPath = " + rootPath + "\n\n[indexing]\nchecksum.enabled = true\n"
+	if err := os.WriteFile(layout.ConfigPath, []byte(configText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	database, err := OpenDatabase(layout.DatabasePath, DatabaseReadWrite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.InitializeSchema(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootPath, "one.txt"), []byte("one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := NewRoot(rootPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updates := []ReconcileProgress{}
+	result, err := RunReconciliation(context.Background(), root, rootPath, "", ReconcileOptions{Progress: func(update ReconcileProgress) {
+		updates = append(updates, update)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Plan == nil || !result.Plan.Complete {
+		t.Fatal("progress reconciliation incomplete")
+	}
+	indexing, complete := false, false
+	for _, update := range updates {
+		if update.Stage == ReconcileProgressIndexing && update.Current == 1 && update.Total == 1 && update.Path == "one.txt" {
+			indexing = true
+		}
+		if update.Stage == ReconcileProgressComplete {
+			complete = true
+		}
+	}
+	if !indexing || !complete {
+		t.Fatalf("missing progress updates: %#v", updates)
 	}
 }

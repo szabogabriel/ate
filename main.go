@@ -13,7 +13,7 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	if err := cli.DispatchTo(args, stdout); err != nil {
+	if err := cli.DispatchToWithWriters(args, stdout, stderr); err != nil {
 		code := cli.ExitCode(err)
 		if code != 3 {
 			fmt.Fprintln(stderr, err)
