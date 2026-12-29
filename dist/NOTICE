@@ -1,0 +1,6 @@
+ATE
+Copyright 2026 ATE contributors
+
+This product includes software developed by the ATE project.
+
+Third-party dependencies are listed in go.mod and go.sum. Their licenses apply under their respective terms.
