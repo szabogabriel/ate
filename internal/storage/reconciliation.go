@@ -26,6 +26,8 @@ type StoredObject struct {
 	Name           string
 	Type           string
 	Size           int64
+	ModTime        string
+	ChangeTime     string
 	Checksum       string
 	FilesystemHint string
 	Lifecycle      string
@@ -70,6 +72,7 @@ func (d *Database) StoredActiveObjects(ctx context.Context) ([]StoredObject, err
 	}
 	rows, err := d.db.QueryContext(ctx, `
 		SELECT id, root_relative_path, name, object_type, COALESCE(size, 0),
+		       COALESCE(mtime, ''), COALESCE(ctime, ''),
 		       COALESCE(checksum_sha256, ''), COALESCE(filesystem_hint, ''), lifecycle_state
 		FROM objects
 		WHERE lifecycle_state IN ('active', 'ignored')
@@ -83,7 +86,7 @@ func (d *Database) StoredActiveObjects(ctx context.Context) ([]StoredObject, err
 	for rows.Next() {
 		var object StoredObject
 		if err := rows.Scan(&object.ID, &object.Path, &object.Name, &object.Type, &object.Size,
-			&object.Checksum, &object.FilesystemHint, &object.Lifecycle); err != nil {
+			&object.ModTime, &object.ChangeTime, &object.Checksum, &object.FilesystemHint, &object.Lifecycle); err != nil {
 			return nil, fmt.Errorf("scan active object: %w", err)
 		}
 		objects = append(objects, object)
@@ -140,34 +143,38 @@ func BuildReconcilePlan(result *TraversalResult, stored []StoredObject, scope st
 				plan.Items = append(plan.Items, ReconcileItem{Action: ActionReactivate, ObjectID: existing.ID, Path: observed.StorageRelative, Observed: &observed, Reason: "ignore rule removed and object identity retained"})
 				continue
 			}
-			plan.Items = append(plan.Items, ReconcileItem{Action: ActionUpdate, ObjectID: existing.ID, Path: observed.StorageRelative, Observed: &observed, Reason: "same path and type preserves identity"})
+			if !storedObjectMatchesObserved(existing, observed) {
+				plan.Items = append(plan.Items, ReconcileItem{Action: ActionUpdate, ObjectID: existing.ID, Path: observed.StorageRelative, Observed: &observed, Reason: "same path and type preserves identity"})
+			}
 		}
 	}
 
 	if result.Complete {
-		matchedMoves := map[string]StoredObject{}
+		matchedMoveIDs := map[int64]bool{}
 		usedStoredIDs := map[int64]bool{}
 		ambiguousStoredIDs := map[int64]bool{}
 		candidateUsage := map[int64]int{}
 		candidateForObserved := map[string][]StoredObject{}
+
+		missingByIdentity := map[string][]StoredObject{}
+		for _, missing := range storedInScope {
+			if missing.Lifecycle != "active" || missing.FilesystemHint == "" {
+				continue
+			}
+			if _, present := observedPaths[missing.Path]; present {
+				continue
+			}
+			key := missing.Type + "\x00" + missing.FilesystemHint
+			missingByIdentity[key] = append(missingByIdentity[key], missing)
+		}
 		for _, observed := range result.Objects {
 			if _, exists := storedByPath[observed.StorageRelative]; exists {
 				continue
 			}
 			candidates := []StoredObject{}
-			for _, missing := range storedInScope {
-				if missing.Lifecycle != "active" {
-					continue
-				}
-				if _, seen := observedPaths[missing.Path]; seen {
-					continue
-				}
-				if missing.Type != observed.Type {
-					continue
-				}
-				if observed.FilesystemHint != "" && missing.FilesystemHint != "" && missing.FilesystemHint == observed.FilesystemHint {
-					candidates = append(candidates, missing)
-				}
+			if observed.FilesystemHint != "" {
+				key := observed.Type + "\x00" + observed.FilesystemHint
+				candidates = append(candidates, missingByIdentity[key]...)
 			}
 			candidateForObserved[observed.StorageRelative] = candidates
 			if len(candidates) == 1 {
@@ -188,7 +195,7 @@ func BuildReconcilePlan(result *TraversalResult, stored []StoredObject, scope st
 					continue
 				}
 				usedStoredIDs[candidate.ID] = true
-				matchedMoves[observed.StorageRelative] = candidate
+				matchedMoveIDs[candidate.ID] = true
 				plan.Items = append(plan.Items, ReconcileItem{Action: ActionMove, ObjectID: candidate.ID, Path: observed.StorageRelative, Observed: &observed, Reason: "unique stable filesystem identity"})
 				continue
 			}
@@ -198,29 +205,17 @@ func BuildReconcilePlan(result *TraversalResult, stored []StoredObject, scope st
 					ambiguousStoredIDs[candidate.ID] = true
 				}
 			}
-			if _, exists := storedByPath[observed.StorageRelative]; !exists {
-				plan.Items = append(plan.Items, ReconcileItem{Action: ActionCreate, Path: observed.StorageRelative, Observed: &observed, Reason: "new object; identity not inherited from content"})
-			}
+			plan.Items = append(plan.Items, ReconcileItem{Action: ActionCreate, Path: observed.StorageRelative, Observed: &observed, Reason: "new object; identity not inherited from content"})
 		}
 
 		for _, missing := range storedInScope {
-			if missing.Lifecycle != "active" {
-				continue
-			}
-			if ambiguousStoredIDs[missing.ID] {
+			if missing.Lifecycle != "active" || ambiguousStoredIDs[missing.ID] {
 				continue
 			}
 			if _, present := observedPaths[missing.Path]; present {
 				continue
 			}
-			moved := false
-			for _, movedObject := range matchedMoves {
-				if movedObject.ID == missing.ID {
-					moved = true
-					break
-				}
-			}
-			if !moved {
+			if !matchedMoveIDs[missing.ID] {
 				plan.Items = append(plan.Items, ReconcileItem{Action: ActionDelete, ObjectID: missing.ID, Path: missing.Path, Reason: "confirmed missing in complete scope"})
 			}
 		}
@@ -239,6 +234,10 @@ func inScope(relativePath, scope string) bool {
 }
 
 func ApplyReconcilePlan(ctx context.Context, database *Database, plan *ReconcilePlan) error {
+	return ApplyReconcilePlanWithProgress(ctx, database, plan, nil)
+}
+
+func ApplyReconcilePlanWithProgress(ctx context.Context, database *Database, plan *ReconcilePlan, progress func(ReconcileProgress)) error {
 	if database == nil || database.db == nil {
 		return fmt.Errorf("database is not open")
 	}
@@ -248,6 +247,15 @@ func ApplyReconcilePlan(ctx context.Context, database *Database, plan *Reconcile
 	// Partial plans may apply confirmed creates and updates; deletion inference is absent.
 	return database.WithWriteTransaction(ctx, func(conn *sql.Conn) error {
 		now := time.Now().UTC().Format(time.RFC3339Nano)
+		resolver, err := newTechnicalTagResolver(ctx, conn)
+		if err != nil {
+			return err
+		}
+		defer resolver.Close()
+
+		current := 0
+		total := len(plan.Items)
+		lastReport := time.Now().Add(-time.Second)
 		for _, item := range plan.Items {
 			if !plan.Complete && item.Action == ActionDelete {
 				continue
@@ -275,7 +283,7 @@ func ApplyReconcilePlan(ctx context.Context, database *Database, plan *Reconcile
 					if err != nil {
 						return fmt.Errorf("read created object id %s: %w", item.Path, err)
 					}
-					if err := applyTechnicalTags(ctx, conn, objectID, item.Observed, now); err != nil {
+					if err := applyTechnicalTags(ctx, conn, resolver, objectID, item.Observed, now); err != nil {
 						return err
 					}
 				}
@@ -290,8 +298,10 @@ func ApplyReconcilePlan(ctx context.Context, database *Database, plan *Reconcile
 				if err != nil {
 					return fmt.Errorf("update object %s: %w", item.Path, err)
 				}
-				if err := refreshTechnicalTags(ctx, conn, item.ObjectID, item.Observed, now); err != nil {
-					return err
+				if item.Observed.Checksum != "" {
+					if err := refreshTechnicalTags(ctx, conn, resolver, item.ObjectID, item.Observed, now); err != nil {
+						return err
+					}
 				}
 			case ActionMove:
 				if item.Observed == nil {
@@ -304,7 +314,7 @@ func ApplyReconcilePlan(ctx context.Context, database *Database, plan *Reconcile
 				if err != nil {
 					return fmt.Errorf("move object %s: %w", item.Path, err)
 				}
-				if err := refreshTechnicalTags(ctx, conn, item.ObjectID, item.Observed, now); err != nil {
+				if err := refreshTechnicalTags(ctx, conn, resolver, item.ObjectID, item.Observed, now); err != nil {
 					return err
 				}
 			case ActionDelete:
@@ -330,10 +340,21 @@ func ApplyReconcilePlan(ctx context.Context, database *Database, plan *Reconcile
 				if err != nil {
 					return fmt.Errorf("reactivate object %s: %w", item.Path, err)
 				}
-				if err := refreshTechnicalTags(ctx, conn, item.ObjectID, item.Observed, now); err != nil {
+				if err := refreshTechnicalTags(ctx, conn, resolver, item.ObjectID, item.Observed, now); err != nil {
 					return err
 				}
 			}
+			current++
+			if progress != nil {
+				nowReport := time.Now()
+				if nowReport.Sub(lastReport) >= 100*time.Millisecond || current == total {
+					progress(ReconcileProgress{Stage: ReconcileProgressWriting, Current: current, Total: total, Path: item.Path, Action: item.Action})
+					lastReport = nowReport
+				}
+			}
+		}
+		if progress != nil && len(plan.Items) > 0 {
+			progress(ReconcileProgress{Stage: ReconcileProgressCommitting, Current: total, Total: total})
 		}
 		return nil
 	})
@@ -347,7 +368,48 @@ func (i ReconcileItem) Name() string {
 	return parts[len(parts)-1]
 }
 
-func applyTechnicalTags(ctx context.Context, conn *sql.Conn, objectID int64, observed *ObservedObject, now string) error {
+type technicalTagResolver struct {
+	selectTag *sql.Stmt
+	insertTag *sql.Stmt
+	assignTag *sql.Stmt
+	ids       map[string]int64
+}
+
+func newTechnicalTagResolver(ctx context.Context, conn *sql.Conn) (*technicalTagResolver, error) {
+	selectTag, err := conn.PrepareContext(ctx, `SELECT id FROM tags WHERE category=? AND value=? LIMIT 1`)
+	if err != nil {
+		return nil, fmt.Errorf("prepare technical tag lookup: %w", err)
+	}
+	insertTag, err := conn.PrepareContext(ctx, `INSERT INTO tags(category, value, created_at) VALUES (?, ?, ?)`)
+	if err != nil {
+		selectTag.Close()
+		return nil, fmt.Errorf("prepare technical tag insert: %w", err)
+	}
+	assignTag, err := conn.PrepareContext(ctx, `INSERT OR IGNORE INTO assignments(object_id, tag_id, assigned_at) VALUES (?, ?, ?)`)
+	if err != nil {
+		selectTag.Close()
+		insertTag.Close()
+		return nil, fmt.Errorf("prepare technical tag assignment: %w", err)
+	}
+	return &technicalTagResolver{selectTag: selectTag, insertTag: insertTag, assignTag: assignTag, ids: make(map[string]int64)}, nil
+}
+
+func (r *technicalTagResolver) Close() {
+	if r == nil {
+		return
+	}
+	if r.assignTag != nil {
+		_ = r.assignTag.Close()
+	}
+	if r.insertTag != nil {
+		_ = r.insertTag.Close()
+	}
+	if r.selectTag != nil {
+		_ = r.selectTag.Close()
+	}
+}
+
+func applyTechnicalTags(ctx context.Context, conn *sql.Conn, resolver *technicalTagResolver, objectID int64, observed *ObservedObject, now string) error {
 	if observed == nil || observed.Type != "file" {
 		return nil
 	}
@@ -364,28 +426,32 @@ func applyTechnicalTags(ctx context.Context, conn *sql.Conn, objectID int64, obs
 		if requested.Value == "" {
 			continue
 		}
-		var tagID int64
-		err := conn.QueryRowContext(ctx, `SELECT id FROM tags WHERE category=? AND value=? LIMIT 1`, requested.Category, requested.Value).Scan(&tagID)
-		if err == sql.ErrNoRows {
-			result, err := conn.ExecContext(ctx, `INSERT INTO tags(category, value, created_at) VALUES (?, ?, ?)`, requested.Category, requested.Value, now)
-			if err != nil {
-				return fmt.Errorf("create technical tag %s:%s: %w", requested.Category, requested.Value, err)
+		key := requested.Category + "\x00" + requested.Value
+		tagID, cached := resolver.ids[key]
+		if !cached {
+			err := resolver.selectTag.QueryRowContext(ctx, requested.Category, requested.Value).Scan(&tagID)
+			if err == sql.ErrNoRows {
+				result, err := resolver.insertTag.ExecContext(ctx, requested.Category, requested.Value, now)
+				if err != nil {
+					return fmt.Errorf("create technical tag %s:%s: %w", requested.Category, requested.Value, err)
+				}
+				tagID, err = result.LastInsertId()
+				if err != nil {
+					return fmt.Errorf("read technical tag id %s:%s: %w", requested.Category, requested.Value, err)
+				}
+			} else if err != nil {
+				return fmt.Errorf("resolve technical tag %s:%s: %w", requested.Category, requested.Value, err)
 			}
-			tagID, err = result.LastInsertId()
-			if err != nil {
-				return fmt.Errorf("read technical tag id %s:%s: %w", requested.Category, requested.Value, err)
-			}
-		} else if err != nil {
-			return fmt.Errorf("resolve technical tag %s:%s: %w", requested.Category, requested.Value, err)
+			resolver.ids[key] = tagID
 		}
-		if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO assignments(object_id, tag_id, assigned_at) VALUES (?, ?, ?)`, objectID, tagID, now); err != nil {
+		if _, err := resolver.assignTag.ExecContext(ctx, objectID, tagID, now); err != nil {
 			return fmt.Errorf("assign technical tag %s:%s: %w", requested.Category, requested.Value, err)
 		}
 	}
 	return nil
 }
 
-func refreshTechnicalTags(ctx context.Context, conn *sql.Conn, objectID int64, observed *ObservedObject, now string) error {
+func refreshTechnicalTags(ctx context.Context, conn *sql.Conn, resolver *technicalTagResolver, objectID int64, observed *ObservedObject, now string) error {
 	if observed == nil || observed.Type != "file" {
 		return nil
 	}
@@ -397,7 +463,7 @@ func refreshTechnicalTags(ctx context.Context, conn *sql.Conn, objectID int64, o
 	`, objectID); err != nil {
 		return fmt.Errorf("remove obsolete technical tags: %w", err)
 	}
-	return applyTechnicalTags(ctx, conn, objectID, observed, now)
+	return applyTechnicalTags(ctx, conn, resolver, objectID, observed, now)
 }
 
 func filepathBase(storageRelative string) string {
@@ -406,4 +472,17 @@ func filepathBase(storageRelative string) string {
 		return ""
 	}
 	return parts[len(parts)-1]
+}
+
+func storedObjectMatchesObserved(stored StoredObject, observed ObservedObject) bool {
+	if stored.Type != observed.Type || stored.Size != observed.Size || stored.ModTime != observed.ModTime || stored.ChangeTime != observed.ChangeTime || stored.FilesystemHint != observed.FilesystemHint {
+		return false
+	}
+	if observed.Type == "file" {
+		if observed.Checksum == "" {
+			return stored.Checksum == ""
+		}
+		return stored.Checksum == observed.Checksum
+	}
+	return true
 }

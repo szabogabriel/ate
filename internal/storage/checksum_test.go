@@ -92,6 +92,22 @@ func TestChecksumReuseVerifyAndDisabledPolicy(t *testing.T) {
 	}
 }
 
+func TestChecksumMissingCacheIsRecalculated(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "file.txt")
+	if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	observation := HashFile(context.Background(), path)
+	observedObject := ObservedObject{Absolute: path, StorageRelative: "file.txt", Type: "file", Size: observation.Size, ModTime: observation.ModTime, FilesystemHint: observation.FilesystemHint}
+	emptyRecord := &ChecksumRecord{Size: observation.Size, ModTime: observation.ModTime, FilesystemHint: observation.FilesystemHint}
+
+	result := ChecksumForObservation(context.Background(), observedObject, emptyRecord, true, false)
+	if result.State != ChecksumValid || result.SHA256 == "" {
+		t.Fatalf("missing checksum was not recalculated: %#v", result)
+	}
+}
+
 func TestHashFileCancellationAndMissingPath(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

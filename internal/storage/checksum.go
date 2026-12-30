@@ -124,7 +124,7 @@ func ChecksumForObservation(ctx context.Context, observation ObservedObject, exi
 		return ChecksumResult{State: ChecksumAbsent, Error: "checksum policy is disabled"}
 	}
 
-	if existing != nil && !verify {
+	if existing != nil && existing.SHA256 != "" && !verify {
 		if existing.Size == observation.Size && existing.ModTime == observation.ModTime {
 			if existing.FilesystemHint == observation.FilesystemHint || existing.FilesystemHint == "" {
 				return ChecksumResult{

@@ -551,7 +551,7 @@ func TestReconcileProgressRendererNonTTY(t *testing.T) {
 	var progress bytes.Buffer
 	renderer := newReconcileProgressRenderer(&progress)
 	renderer(storage.ReconcileProgress{Stage: storage.ReconcileProgressIndexing, Current: 13, Total: 287, Path: "MyFile.txt"})
-	if !strings.Contains(progress.String(), "(13/287) MyFile.txt — indexing") {
+	if !strings.Contains(progress.String(), "Calculating checksums (13/287) MyFile.txt") {
 		t.Fatalf("unexpected progress output: %q", progress.String())
 	}
 }

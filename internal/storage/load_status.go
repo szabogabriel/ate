@@ -11,10 +11,14 @@ import (
 type ReconcileProgressStage string
 
 const (
-	ReconcileProgressScanning ReconcileProgressStage = "scanning"
-	ReconcileProgressIndexing ReconcileProgressStage = "indexing"
-	ReconcileProgressApplying ReconcileProgressStage = "applying"
-	ReconcileProgressComplete ReconcileProgressStage = "complete"
+	ReconcileProgressScanning     ReconcileProgressStage = "scanning"
+	ReconcileProgressChecksumming ReconcileProgressStage = "checksumming"
+	ReconcileProgressIndexing     ReconcileProgressStage = "indexing"
+	ReconcileProgressPreparing    ReconcileProgressStage = "preparing"
+	ReconcileProgressApplying     ReconcileProgressStage = "applying"
+	ReconcileProgressWriting      ReconcileProgressStage = "writing"
+	ReconcileProgressCommitting   ReconcileProgressStage = "committing"
+	ReconcileProgressComplete     ReconcileProgressStage = "complete"
 )
 
 type ReconcileProgress struct {
@@ -22,6 +26,7 @@ type ReconcileProgress struct {
 	Current int
 	Total   int
 	Path    string
+	Action  ReconcileAction
 }
 
 type ReconcileOptions struct {
@@ -90,6 +95,10 @@ func RunReconciliation(ctx context.Context, root *Root, workingDir, target strin
 		}
 	}
 	currentFile := 0
+	storedByPath := make(map[string]StoredObject, len(stored))
+	for _, object := range stored {
+		storedByPath[object.Path] = object
+	}
 	for i := range traversal.Objects {
 		observed := &traversal.Objects[i]
 		if observed.Type != "file" {
@@ -98,7 +107,7 @@ func RunReconciliation(ctx context.Context, root *Root, workingDir, target strin
 		currentFile++
 		reportProgress(ReconcileProgress{Stage: ReconcileProgressIndexing, Current: currentFile, Total: regularFiles, Path: observed.StorageRelative})
 
-		existing := findStoredChecksum(stored, observed.StorageRelative)
+		existing := findStoredChecksum(storedByPath, observed.StorageRelative)
 		checksum := ChecksumForObservation(ctx, *observed, existing, config.Indexing.ChecksumEnabled, options.Verify)
 		if checksum.State == ChecksumValid {
 			observed.Checksum = checksum.SHA256
@@ -116,6 +125,7 @@ func RunReconciliation(ctx context.Context, root *Root, workingDir, target strin
 		}
 		resolvedScope = resolved.StorageRelative
 	}
+	reportProgress(ReconcileProgress{Stage: ReconcileProgressPreparing, Path: target})
 	plan := BuildReconcilePlan(traversal, stored, resolvedScope)
 	if len(traversal.Failures) > 0 {
 		for _, failure := range traversal.Failures {
@@ -126,26 +136,30 @@ func RunReconciliation(ctx context.Context, root *Root, workingDir, target strin
 
 	if !options.DryRun {
 		if len(plan.Items) > 0 {
-			reportProgress(ReconcileProgress{Stage: ReconcileProgressApplying, Current: 0, Total: len(plan.Items)})
+			reportProgress(ReconcileProgress{Stage: ReconcileProgressWriting, Current: 0, Total: len(plan.Items)})
 		}
-		if err := ApplyReconcilePlan(ctx, database, plan); err != nil {
+		if err := ApplyReconcilePlanWithProgress(ctx, database, plan, func(update ReconcileProgress) {
+			reportProgress(update)
+		}); err != nil {
 			return nil, err
 		}
 		if len(plan.Items) > 0 {
-			reportProgress(ReconcileProgress{Stage: ReconcileProgressApplying, Current: len(plan.Items), Total: len(plan.Items)})
+			reportProgress(ReconcileProgress{Stage: ReconcileProgressCommitting, Current: len(plan.Items), Total: len(plan.Items)})
 		}
 	}
 	reportProgress(ReconcileProgress{Stage: ReconcileProgressComplete, Current: len(plan.Items), Total: len(plan.Items)})
 	return &ReconcileResult{Plan: plan}, nil
 }
 
-func findStoredChecksum(stored []StoredObject, relativePath string) *ChecksumRecord {
-	for _, object := range stored {
-		if object.Path == relativePath {
-			return &ChecksumRecord{
-				SHA256: object.Checksum, Size: object.Size, FilesystemHint: object.FilesystemHint,
-			}
-		}
+func findStoredChecksum(storedByPath map[string]StoredObject, relativePath string) *ChecksumRecord {
+	object, ok := storedByPath[relativePath]
+	if !ok {
+		return nil
 	}
-	return nil
+	return &ChecksumRecord{
+		SHA256:         object.Checksum,
+		Size:           object.Size,
+		ModTime:        object.ModTime,
+		FilesystemHint: object.FilesystemHint,
+	}
 }

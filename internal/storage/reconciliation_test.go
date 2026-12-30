@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -336,5 +337,33 @@ func TestRunReconciliationReportsProgress(t *testing.T) {
 	}
 	if !indexing || !complete {
 		t.Fatalf("missing progress updates: %#v", updates)
+	}
+}
+
+func TestBuildReconcilePlanUnchangedObjectNoUpdate(t *testing.T) {
+	observed := ObservedObject{StorageRelative: "keep.txt", Type: "file", Size: 10, ModTime: "2026-12-29T00:00:00Z", ChangeTime: "2026-12-29T00:00:01Z", Checksum: "a", FilesystemHint: "dev=1,ino=1"}
+	stored := []StoredObject{{ID: 1, Path: "keep.txt", Name: "keep.txt", Type: "file", Size: 10, ModTime: "2026-12-29T00:00:00Z", ChangeTime: "2026-12-29T00:00:01Z", Checksum: "a", FilesystemHint: "dev=1,ino=1", Lifecycle: "active"}}
+	plan := BuildReconcilePlan(&TraversalResult{Complete: true, Objects: []ObservedObject{observed}}, stored, ".")
+	if len(plan.Items) != 0 {
+		t.Fatalf("unchanged object produced actions: %#v", plan.Items)
+	}
+}
+
+func BenchmarkBuildReconcilePlanSynthetic(b *testing.B) {
+	for _, size := range []int{1000, 10000, 100000} {
+		b.Run(fmt.Sprintf("objects-%d", size), func(b *testing.B) {
+			stored := make([]StoredObject, size)
+			observed := make([]ObservedObject, size)
+			for i := 0; i < size; i++ {
+				path := fmt.Sprintf("folder-%d/file-%d.txt", i%100, i)
+				stored[i] = StoredObject{ID: int64(i + 1), Path: path, Name: fmt.Sprintf("file-%d.txt", i), Type: "file", Size: 10, ModTime: "2026-12-29T00:00:00Z", FilesystemHint: fmt.Sprintf("dev=1,ino=%d", i+1), Lifecycle: "active"}
+				observed[i] = ObservedObject{StorageRelative: path, Type: "file", Size: 10, ModTime: "2026-12-29T00:00:00Z", FilesystemHint: fmt.Sprintf("dev=1,ino=%d", i+1)}
+			}
+			result := &TraversalResult{Complete: true, Objects: observed}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_ = BuildReconcilePlan(result, stored, ".")
+			}
+		})
 	}
 }
